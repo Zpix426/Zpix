@@ -166,28 +166,6 @@ build.bat
 
 ---
 
-## 如何上传安装包到 GitHub Release
-
-提供**网页手动上传**与**Git Tag 自动发布**两种方式：
-
-### 方式 A：在 GitHub 网页直接上传（最直观，推荐）
-
-1. 打开仓库页面 **`https://github.com/Zpix426/Zpix/releases`**，点击右上角 **`Draft a new release`**。
-2. 点击 **`Choose a tag`**，输入版本号（例如 `v0.4.0`），点击 **`Create new tag: v0.4.0 on publish`**。
-3. 填写标题（例如 `Zpix v0.4.0`）和更新说明。
-4. 将本地编好的 **`ZpixSetup.exe`**（以及可选的便携版 `Zpix.exe`）直接拖入底部的 **`Attach binaries by dropping them here or selecting them`** 区域，等待进度条走完。
-5. 点击绿色按钮 **`Publish release`** 即可生成永久下载直链！
-
-### 方式 B：用 GitHub CLI 一行命令上传
-
-如果本机安装了 [GitHub CLI (`gh`)](https://cli.github.com/) 并已 `gh auth login`：
-
-```powershell
-gh release create v0.4.0 build\ZpixSetup.exe build\Zpix.exe --title "Zpix v0.4.0" --notes "首发 Windows 安装包与便携版"
-```
-
----
-
 ## 🤝 推广致谢
 
 感谢以下社区平台在本项目推广与交流过程中给予的支持（排名不分先后）：
