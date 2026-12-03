@@ -137,7 +137,6 @@ Zpix/
 │   ├── third_party/         # ONNX Runtime C/C++ 头文件与 PP-OCRv5 字典
 │   └── build.bat            # MinGW-w64 一键构建与安装包打包脚本
 ├── mac/                     # macOS 原生客户端目录（规划与开发中）
-├── web/                     # Zpix 官方宣传网站静态源码（部署于 zpix.426tao.com）
 ├── docs/images/             # 产品文档与界面预览资源
 ├── .github/workflows/       # GitHub Actions 自动构建与 Release 发布工作流
 ├── LICENSE                  # MIT 开源许可证
