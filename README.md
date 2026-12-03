@@ -10,6 +10,7 @@
 
 <br />
 
+[![Website](https://img.shields.io/badge/Website-zpix.426tao.com-f09015)](https://zpix.426tao.com)
 [![Release](https://img.shields.io/github/v/release/Zpix426/Zpix?label=release&color=f09015)](https://github.com/Zpix426/Zpix/releases)
 [![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?logo=windows&logoColor=white)](windows/)
 [![macOS](https://img.shields.io/badge/macOS-WIP-111827?logo=apple&logoColor=white)](mac/)
@@ -19,6 +20,7 @@
 
 <br />
 
+**[项目官网 (zpix.426tao.com)](https://zpix.426tao.com)** ·
 **[下载安装包 (Releases)](https://github.com/Zpix426/Zpix/releases)** ·
 [功能亮点](#功能亮点) ·
 [快速上手](#快速上手) ·
@@ -135,6 +137,7 @@ Zpix/
 │   ├── third_party/         # ONNX Runtime C/C++ 头文件与 PP-OCRv5 字典
 │   └── build.bat            # MinGW-w64 一键构建与安装包打包脚本
 ├── mac/                     # macOS 原生客户端目录（规划与开发中）
+├── web/                     # Zpix 官方宣传网站静态源码（部署于 zpix.426tao.com）
 ├── docs/images/             # 产品文档与界面预览资源
 ├── .github/workflows/       # GitHub Actions 自动构建与 Release 发布工作流
 ├── LICENSE                  # MIT 开源许可证
