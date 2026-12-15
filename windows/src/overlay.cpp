@@ -954,21 +954,28 @@ static ArrowHit HitTestArrowItems(const OverlayState* st, POINT ptClient, int* o
     if (!st || st->phase != 2 || st->items.empty()) return ArrowHit::None;
     POINT ptScreen{ptClient.x + st->vs.left, ptClient.y + st->vs.top};
 
-    if (IsValidArrowIndex(st, st->selectedAnn)) {
-        ArrowHit h = HitTestArrow(st->items[st->selectedAnn], ptScreen, 11.5f, true);
+    auto checkIdx = [&](int idx) -> ArrowHit {
+        if (!IsValidArrowIndex(st, idx)) return ArrowHit::None;
+        ArrowHit h = HitTestArrow(st->items[idx], ptScreen, 11.5f, true);
         if (h != ArrowHit::None) {
-            if (outIdx) *outIdx = st->selectedAnn;
+            if (outIdx) *outIdx = idx;
             return h;
         }
+        return ArrowHit::None;
+    };
+
+    if (st->hoverAnn >= 0) {
+        ArrowHit h = checkIdx(st->hoverAnn);
+        if (h != ArrowHit::None) return h;
+    }
+    if (st->selectedAnn >= 0 && st->selectedAnn != st->hoverAnn) {
+        ArrowHit h = checkIdx(st->selectedAnn);
+        if (h != ArrowHit::None) return h;
     }
     for (int i = (int)st->items.size() - 1; i >= 0; --i) {
-        if (i == st->selectedAnn) continue;
-        if (st->items[i].type != AnnType::Arrow) continue;
-        ArrowHit h = HitTestArrow(st->items[i], ptScreen, 9.5f, false);
-        if (h != ArrowHit::None) {
-            if (outIdx) *outIdx = i;
-            return h;
-        }
+        if (i == st->hoverAnn || i == st->selectedAnn) continue;
+        ArrowHit h = checkIdx(i);
+        if (h != ArrowHit::None) return h;
     }
     return ArrowHit::None;
 }
@@ -2062,20 +2069,22 @@ void PaintOverlay(HWND hwnd) {
                 DrawAnnotations(dc, one, annOff);
             }
             if (g_ov->phase == 2 && !g_ov->drawing) {
-                if (IsValidArrowIndex(g_ov, g_ov->selectedAnn)) {
-                    ArrowHit hHit =
-                        (g_ov->hoverAnn == g_ov->selectedAnn) ? g_ov->hoverAnnHit : ArrowHit::None;
-                    ArrowHit aHit =
-                        (g_ov->annDragIdx == g_ov->selectedAnn) ? g_ov->annDragMode : ArrowHit::None;
-                    DrawArrowControls(dc, g_ov->items[g_ov->selectedAnn], annOff, hHit, aHit, true);
+                int showIdx = -1;
+                ArrowHit hHit = ArrowHit::None;
+                ArrowHit aHit = ArrowHit::None;
+                if (g_ov->annDragMode != ArrowHit::None &&
+                    IsValidArrowIndex(g_ov, g_ov->annDragIdx)) {
+                    showIdx = g_ov->annDragIdx;
+                    aHit = g_ov->annDragMode;
+                    hHit = g_ov->annDragMode;
+                } else if (IsValidArrowIndex(g_ov, g_ov->hoverAnn) &&
+                           g_ov->hoverAnnHit != ArrowHit::None &&
+                           (g_ov->tool == TOOL_ARROW || g_ov->tool == TOOL_NONE)) {
+                    showIdx = g_ov->hoverAnn;
+                    hHit = g_ov->hoverAnnHit;
                 }
-                if (IsValidArrowIndex(g_ov, g_ov->hoverAnn) &&
-                    g_ov->hoverAnn != g_ov->selectedAnn &&
-                    g_ov->hoverAnnHit != ArrowHit::None &&
-                    g_ov->annDragMode == ArrowHit::None &&
-                    (g_ov->tool == TOOL_ARROW || g_ov->tool == TOOL_NONE)) {
-                    DrawArrowControls(dc, g_ov->items[g_ov->hoverAnn], annOff, g_ov->hoverAnnHit,
-                                      ArrowHit::None, false);
+                if (showIdx >= 0) {
+                    DrawArrowControls(dc, g_ov->items[showIdx], annOff, hHit, aHit, true);
                 }
             }
             if (g_ov->hEdit) DrawLiveEdit(dc);
@@ -2164,7 +2173,9 @@ void PaintOverlay(HWND hwnd) {
             swprintf(label, 112, L"%d × %d  ·  已图译 (按 G 切回原图)", w, h);
         } else if (g_ov->imgTrHasCache) {
             swprintf(label, 112, L"%d × %d  ·  原图 (按 G 显示译文)", w, h);
-        } else if (IsValidArrowIndex(g_ov, g_ov->selectedAnn)) {
+        } else if (IsValidArrowIndex(g_ov, g_ov->hoverAnn) &&
+                   g_ov->hoverAnnHit != ArrowHit::None &&
+                   (g_ov->tool == TOOL_ARROW || g_ov->tool == TOOL_NONE)) {
             swprintf(label, 112, L"%d × %d  ·  拖 + 移动箭头 · 拖底部旋转 · Del 删除", w, h);
         } else {
             swprintf(label, 112, L"%d × %d", w, h);
@@ -2430,6 +2441,8 @@ void SetActiveTool(int newTool) {
     RECT oldSel = DecorExpandedRect(g_ov->sel);
     bool hadSelArrow = IsValidArrowIndex(g_ov, g_ov->selectedAnn);
     Ann prevSelArrow = hadSelArrow ? g_ov->items[g_ov->selectedAnn] : Ann{};
+    bool hadHovArrow = IsValidArrowIndex(g_ov, g_ov->hoverAnn);
+    Ann prevHovArrow = hadHovArrow ? g_ov->items[g_ov->hoverAnn] : Ann{};
 
     g_ov->tool = (g_ov->tool == newTool) ? TOOL_NONE : newTool;
     if (g_ov->tool != TOOL_ARROW) {
@@ -2468,6 +2481,10 @@ void SetActiveTool(int newTool) {
     }
     if (hadSelArrow) {
         RECT ar = ArrowDirtyRect(prevSelArrow, POINT{-g_ov->vs.left, -g_ov->vs.top}, 30);
+        UnionRect(&oldSel, &oldSel, &ar);
+    }
+    if (hadHovArrow) {
+        RECT ar = ArrowDirtyRect(prevHovArrow, POINT{-g_ov->vs.left, -g_ov->vs.top}, 30);
         UnionRect(&oldSel, &oldSel, &ar);
     }
     InvalidateClientRect(g_ov->hwnd, oldSel);
@@ -3401,20 +3418,21 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
-        // Delete / Backspace 删除当前选中的箭头
-        if (!st->hEdit && (wp == VK_DELETE || wp == VK_BACK) &&
-            IsValidArrowIndex(st, st->selectedAnn)) {
-            int idx = st->selectedAnn;
-            Ann removed = st->items[idx];
-            OverlayState::AnnUndoEntry ue;
-            ue.kind = OverlayState::AnnUndoEntry::DELETE_ANN;
-            ue.index = idx;
-            ue.prev = removed;
-            st->undoStack.push_back(ue);
-            st->items.erase(st->items.begin() + idx);
-            ClearArrowInteraction(st);
-            InvalidateArrowState(hwnd, st, &removed);
-            return 0;
+        // Delete / Backspace 删除当前悬停或选中的箭头
+        if (!st->hEdit && (wp == VK_DELETE || wp == VK_BACK)) {
+            int delIdx = IsValidArrowIndex(st, st->hoverAnn) ? st->hoverAnn : st->selectedAnn;
+            if (IsValidArrowIndex(st, delIdx)) {
+                Ann removed = st->items[delIdx];
+                OverlayState::AnnUndoEntry ue;
+                ue.kind = OverlayState::AnnUndoEntry::DELETE_ANN;
+                ue.index = delIdx;
+                ue.prev = removed;
+                st->undoStack.push_back(ue);
+                st->items.erase(st->items.begin() + delIdx);
+                ClearArrowInteraction(st);
+                InvalidateArrowState(hwnd, st, &removed);
+                return 0;
+            }
         }
 
         // 方向键：若已选中箭头则 1px/5px 微调箭头位置，否则 1px 微调选区（Shift+方向键微调宽高）
