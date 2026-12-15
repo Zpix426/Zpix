@@ -118,6 +118,182 @@ static void DrawArrow(HDC dc, POINT a, POINT b, int width, COLORREF color) {
     g.FillPolygon(&brush, pts, 7);
 }
 
+ArrowHit HitTestArrow(const Ann& ann, POINT pt, float handleRadius, bool checkCenterGrip) {
+    if (ann.type != AnnType::Arrow) return ArrowHit::None;
+    float ax = (float)ann.a.x, ay = (float)ann.a.y;
+    float bx = (float)ann.b.x, by = (float)ann.b.y;
+    float px = (float)pt.x, py = (float)pt.y;
+    float dx = bx - ax, dy = by - ay;
+    float len = std::sqrt(dx * dx + dy * dy);
+    if (len < 2.0f) return ArrowHit::None;
+
+    if (handleRadius > 0.0f) {
+        float dA = std::hypot(px - ax, py - ay);
+        float dB = std::hypot(px - bx, py - by);
+        if (dA <= handleRadius && dA <= dB) return ArrowHit::Tail;
+        if (dB <= handleRadius) return ArrowHit::Tip;
+    }
+
+    if (checkCenterGrip && len >= 44.0f) {
+        float mx = ax + dx * 0.44f;
+        float my = ay + dy * 0.44f;
+        if (std::hypot(px - mx, py - my) <= 12.0f) return ArrowHit::Body;
+    }
+
+    float t = ((px - ax) * dx + (py - ay) * dy) / (len * len);
+    if (t < -0.05f || t > 1.05f) return ArrowHit::None;
+    float tc = std::max(0.0f, std::min(1.0f, t));
+    float cx = ax + dx * tc;
+    float cy = ay + dy * tc;
+    float dist = std::hypot(px - cx, py - cy);
+
+    float w = (float)(ann.width < 1 ? 1 : ann.width);
+    float headLen = std::min(len * 0.55f, 12.0f + w * 2.8f);
+    float headHalf = headLen * 0.46f;
+    float fromTip = (1.0f - tc) * len;
+    float tol = std::max(9.0f, w * 1.2f + 5.0f);
+    if (fromTip <= headLen && headLen > 1.0f) {
+        float headW = headHalf * (fromTip / headLen) + 6.0f;
+        if (headW > tol) tol = headW;
+    }
+    return (dist <= tol) ? ArrowHit::Body : ArrowHit::None;
+}
+
+RECT ArrowDirtyRect(const Ann& ann, POINT offset, int pad) {
+    RECT r = NormalizePointRect(POINT{ann.a.x + offset.x, ann.a.y + offset.y},
+                                POINT{ann.b.x + offset.x, ann.b.y + offset.y});
+    int extra = pad + (ann.width > 0 ? ann.width * 3 : 6);
+    InflateRect(&r, extra, extra);
+    return r;
+}
+
+void DrawArrowControls(HDC dc, const Ann& ann, POINT offset, ArrowHit hoverHit, ArrowHit activeHit,
+                       bool selected) {
+    if (ann.type != AnnType::Arrow) return;
+    float ax = (float)(ann.a.x + offset.x);
+    float ay = (float)(ann.a.y + offset.y);
+    float bx = (float)(ann.b.x + offset.x);
+    float by = (float)(ann.b.y + offset.y);
+    float dx = bx - ax;
+    float dy = by - ay;
+    float len = std::sqrt(dx * dx + dy * dy);
+    if (len < 2.0f) return;
+
+    Gdiplus::Graphics g(dc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+    auto drawCircleHandle = [&](float cx, float cy, float r, Gdiplus::Color fill,
+                                Gdiplus::Color stroke, float strokeW) {
+        Gdiplus::SolidBrush sh(Gdiplus::Color(44, 15, 23, 42));
+        g.FillEllipse(&sh, cx - r - 0.8f, cy - r + 0.6f, (r + 0.8f) * 2.0f, (r + 0.8f) * 2.0f);
+        Gdiplus::SolidBrush fb(fill);
+        g.FillEllipse(&fb, cx - r, cy - r, r * 2.0f, r * 2.0f);
+        Gdiplus::Pen sp(stroke, strokeW);
+        g.DrawEllipse(&sp, cx - r, cy - r, r * 2.0f, r * 2.0f);
+    };
+
+    const Gdiplus::Color colAmber(255, 240, 144, 21);
+    const Gdiplus::Color colAmberDark(255, 214, 120, 8);
+    const Gdiplus::Color colAmberTint(255, 255, 244, 230);
+    const Gdiplus::Color colBlue(255, 59, 130, 246);
+    const Gdiplus::Color colBlueTint(255, 239, 246, 255);
+    const Gdiplus::Color colWhite(255, 255, 255, 255);
+    const Gdiplus::Color colInk(255, 52, 56, 64);
+
+    if (!selected) {
+        // 未选中箭头的轻量悬停提示，一眼可见可移动/可旋转
+        bool tailHot = (hoverHit == ArrowHit::Tail);
+        bool tipHot = (hoverHit == ArrowHit::Tip);
+        drawCircleHandle(ax, ay, tailHot ? 6.5f : 5.2f,
+                         tailHot ? colAmberTint : Gdiplus::Color(225, 255, 255, 255),
+                         Gdiplus::Color(220, 240, 144, 21), 1.5f);
+        drawCircleHandle(bx, by, tipHot ? 6.0f : 4.8f,
+                         tipHot ? colBlueTint : Gdiplus::Color(225, 255, 255, 255),
+                         Gdiplus::Color(210, 59, 130, 246), 1.5f);
+        if (hoverHit == ArrowHit::Body && len >= 44.0f) {
+            float mx = ax + dx * 0.44f;
+            float my = ay + dy * 0.44f;
+            drawCircleHandle(mx, my, 8.2f, colAmberTint, colAmber, 1.5f);
+            Gdiplus::Pen cp(colAmberDark, 1.6f);
+            cp.SetStartCap(Gdiplus::LineCapRound);
+            cp.SetEndCap(Gdiplus::LineCapRound);
+            g.DrawLine(&cp, mx - 4.0f, my, mx + 4.0f, my);
+            g.DrawLine(&cp, mx, my - 4.0f, mx, my + 4.0f);
+        }
+        return;
+    }
+
+    // 正在旋转底部时，围绕箭头尖端绘制淡橙色虚线旋转轨道提示
+    if (activeHit == ArrowHit::Tail && len >= 12.0f) {
+        Gdiplus::Pen orbit(Gdiplus::Color(115, 240, 144, 21), 1.2f);
+        orbit.SetDashStyle(Gdiplus::DashStyleDash);
+        g.DrawEllipse(&orbit, bx - len, by - len, len * 2.0f, len * 2.0f);
+    }
+
+    // 1) 中部「+」四向移动柄（长度足够时显示；长度较短时仍可直接拖动箭身移动）
+    if (len >= 44.0f) {
+        float mx = ax + dx * 0.44f;
+        float my = ay + dy * 0.44f;
+        bool bodyActive = (activeHit == ArrowHit::Body);
+        bool bodyHot = (hoverHit == ArrowHit::Body || bodyActive);
+        float mr = bodyHot ? 9.5f : 8.5f;
+        drawCircleHandle(mx, my, mr,
+                         bodyActive ? colAmber : (bodyHot ? colAmberTint : colWhite), colAmber,
+                         1.7f);
+
+        Gdiplus::Color iconCol = bodyActive ? colWhite : (bodyHot ? colAmberDark : colInk);
+        Gdiplus::Pen cp(iconCol, 1.55f);
+        cp.SetStartCap(Gdiplus::LineCapRound);
+        cp.SetEndCap(Gdiplus::LineCapRound);
+        const float arm = 4.6f;
+        const float tip = 1.6f;
+        g.DrawLine(&cp, mx - arm, my, mx + arm, my);
+        g.DrawLine(&cp, mx, my - arm, mx, my + arm);
+        // 四向微箭头尖端，明确标识可上下左右移动
+        g.DrawLine(&cp, mx - arm, my, mx - arm + tip, my - tip);
+        g.DrawLine(&cp, mx - arm, my, mx - arm + tip, my + tip);
+        g.DrawLine(&cp, mx + arm, my, mx + arm - tip, my - tip);
+        g.DrawLine(&cp, mx + arm, my, mx + arm - tip, my + tip);
+        g.DrawLine(&cp, mx, my - arm, mx - tip, my - arm + tip);
+        g.DrawLine(&cp, mx, my - arm, mx + tip, my - arm + tip);
+        g.DrawLine(&cp, mx, my + arm, mx - tip, my + arm - tip);
+        g.DrawLine(&cp, mx, my + arm, mx + tip, my + arm - tip);
+    }
+
+    // 2) 底部（起点 a）旋转/拉伸圆柄（内嵌环形旋转箭头图标）
+    {
+        bool tailActive = (activeHit == ArrowHit::Tail);
+        bool tailHot = (hoverHit == ArrowHit::Tail || tailActive);
+        float tr = tailHot ? 8.5f : 7.5f;
+        drawCircleHandle(ax, ay, tr,
+                         tailActive ? colAmber : (tailHot ? colAmberTint : colWhite), colAmber,
+                         1.8f);
+        Gdiplus::Color arcCol = tailActive ? colWhite : (tailHot ? colAmberDark : colInk);
+        Gdiplus::Pen ap(arcCol, 1.45f);
+        ap.SetStartCap(Gdiplus::LineCapRound);
+        ap.SetEndCap(Gdiplus::LineCapRound);
+        float ar = 3.5f;
+        g.DrawArc(&ap, ax - ar, ay - ar, ar * 2.0f, ar * 2.0f, 40.0f, 275.0f);
+        // 弧线末端（315° / 右上方）的旋转小箭翼
+        float ex = ax + ar * 0.707f;
+        float ey = ay - ar * 0.707f;
+        g.DrawLine(&ap, ex, ey, ex - 2.3f, ey);
+        g.DrawLine(&ap, ex, ey, ex, ey - 2.3f);
+    }
+
+    // 3) 尖端（终点 b）指向调节圆柄
+    {
+        bool tipActive = (activeHit == ArrowHit::Tip);
+        bool tipHot = (hoverHit == ArrowHit::Tip || tipActive);
+        float br = tipHot ? 6.8f : 5.8f;
+        drawCircleHandle(bx, by, br,
+                         tipActive ? colBlue : (tipHot ? colBlueTint : colWhite), colBlue, 1.7f);
+        Gdiplus::SolidBrush dot(tipActive ? colWhite : colBlue);
+        g.FillEllipse(&dot, bx - 1.8f, by - 1.8f, 3.6f, 3.6f);
+    }
+}
+
 void DrawAnnotations(HDC dc, const std::vector<Ann>& items, POINT offset) {
     for (const auto& it : items) {
         switch (it.type) {

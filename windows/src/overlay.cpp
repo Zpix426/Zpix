@@ -173,10 +173,25 @@ struct OverlayState {
     RECT hintMonRect{};
 
     // 标注与属性
+    struct AnnUndoEntry {
+        enum Kind { ADD, MODIFY, DELETE_ANN } kind = ADD;
+        int index = -1;
+        Ann prev;
+    };
     std::vector<Ann> items;
+    std::vector<AnnUndoEntry> undoStack;
     int tool = TOOL_NONE;
     bool drawing = false;
     Ann draft;
+    int selectedAnn = -1;
+    int hoverAnn = -1;
+    ArrowHit hoverAnnHit = ArrowHit::None;
+    int annDragIdx = -1;
+    ArrowHit annDragMode = ArrowHit::None;
+    POINT annDragStartScreen{};
+    Ann annDragOrig{};
+    bool annDragMoved = false;
+    bool annDragStartedInsideSel = false;
     int colorIdx = 0;       // 0..5 -> kPalette
     int strokeIdx = 1;      // 0..2 -> 2 / 4 / 6
     int textSizeIdx = 1;    // 0..2 -> 16 / 22 / 32
@@ -915,6 +930,129 @@ static LPCWSTR CursorForSelHit(int hit) {
     case HIT_MOVE: return IDC_SIZEALL;
     default: return IDC_CROSS;
     }
+}
+
+// ---------------------------------------------------------------- 箭头选中 / 移动 / 旋转辅助
+
+static bool IsValidArrowIndex(const OverlayState* st, int idx) {
+    return st && idx >= 0 && idx < (int)st->items.size() && st->items[idx].type == AnnType::Arrow;
+}
+
+static void ClearArrowInteraction(OverlayState* st) {
+    if (!st) return;
+    st->selectedAnn = -1;
+    st->hoverAnn = -1;
+    st->hoverAnnHit = ArrowHit::None;
+    st->annDragIdx = -1;
+    st->annDragMode = ArrowHit::None;
+    st->annDragMoved = false;
+    st->annDragStartedInsideSel = false;
+}
+
+static ArrowHit HitTestArrowItems(const OverlayState* st, POINT ptClient, int* outIdx) {
+    if (outIdx) *outIdx = -1;
+    if (!st || st->phase != 2 || st->items.empty()) return ArrowHit::None;
+    POINT ptScreen{ptClient.x + st->vs.left, ptClient.y + st->vs.top};
+
+    if (IsValidArrowIndex(st, st->selectedAnn)) {
+        ArrowHit h = HitTestArrow(st->items[st->selectedAnn], ptScreen, 11.5f, true);
+        if (h != ArrowHit::None) {
+            if (outIdx) *outIdx = st->selectedAnn;
+            return h;
+        }
+    }
+    for (int i = (int)st->items.size() - 1; i >= 0; --i) {
+        if (i == st->selectedAnn) continue;
+        if (st->items[i].type != AnnType::Arrow) continue;
+        ArrowHit h = HitTestArrow(st->items[i], ptScreen, 9.5f, false);
+        if (h != ArrowHit::None) {
+            if (outIdx) *outIdx = i;
+            return h;
+        }
+    }
+    return ArrowHit::None;
+}
+
+static RECT ArrowOrbitDirtyRect(const Ann& ann, POINT offset) {
+    float dx = (float)(ann.b.x - ann.a.x);
+    float dy = (float)(ann.b.y - ann.a.y);
+    int rad = (int)std::ceil(std::sqrt(dx * dx + dy * dy)) + 16;
+    int bx = ann.b.x + offset.x;
+    int by = ann.b.y + offset.y;
+    return RECT{bx - rad, by - rad, bx + rad, by + rad};
+}
+
+static void InvalidateArrowState(HWND hwnd, OverlayState* st, const Ann* a1, const Ann* a2 = nullptr,
+                                 bool includeOrbit = false) {
+    if (!hwnd || !st) return;
+    POINT off{-st->vs.left, -st->vs.top};
+    RECT dirty = DecorExpandedRect(st->sel);
+    if (a1 && a1->type == AnnType::Arrow) {
+        RECT r1 = ArrowDirtyRect(*a1, off, 30);
+        UnionRect(&dirty, &dirty, &r1);
+        if (includeOrbit) {
+            RECT o1 = ArrowOrbitDirtyRect(*a1, off);
+            UnionRect(&dirty, &dirty, &o1);
+        }
+    }
+    if (a2 && a2->type == AnnType::Arrow) {
+        RECT r2 = ArrowDirtyRect(*a2, off, 30);
+        UnionRect(&dirty, &dirty, &r2);
+        if (includeOrbit) {
+            RECT o2 = ArrowOrbitDirtyRect(*a2, off);
+            UnionRect(&dirty, &dirty, &o2);
+        }
+    }
+    InvalidateClientRect(hwnd, dirty);
+}
+
+static POINT ComputeAdjustedArrowEndpoint(POINT pivot, POINT target, RECT bounds, bool snap15,
+                                          POINT fallbackPt) {
+    POINT clamped{
+        std::max<LONG>(bounds.left, std::min<LONG>(bounds.right, target.x)),
+        std::max<LONG>(bounds.top, std::min<LONG>(bounds.bottom, target.y)),
+    };
+    double vx = (double)(clamped.x - pivot.x);
+    double vy = (double)(clamped.y - pivot.y);
+    double dist = std::hypot(vx, vy);
+    const double minLen = 10.0;
+
+    if (dist < minLen) {
+        double fx = (double)(fallbackPt.x - pivot.x);
+        double fy = (double)(fallbackPt.y - pivot.y);
+        double fl = std::hypot(fx, fy);
+        if (fl < 1e-3) {
+            fx = -1.0;
+            fy = 0.0;
+            fl = 1.0;
+        }
+        vx = (fx / fl) * minLen;
+        vy = (fy / fl) * minLen;
+        dist = minLen;
+    }
+
+    if (snap15) {
+        constexpr double kStep = 3.14159265358979323846 / 12.0;  // 15°
+        double ang = std::atan2(vy, vx);
+        ang = std::round(ang / kStep) * kStep;
+        vx = std::cos(ang) * dist;
+        vy = std::sin(ang) * dist;
+    }
+
+    POINT out{pivot.x + (LONG)std::lround(vx), pivot.y + (LONG)std::lround(vy)};
+    out.x = std::max<LONG>(bounds.left, std::min<LONG>(bounds.right, out.x));
+    out.y = std::max<LONG>(bounds.top, std::min<LONG>(bounds.bottom, out.y));
+    return out;
+}
+
+static int ArrowAngleDeg(const Ann& ann) {
+    double dx = (double)(ann.b.x - ann.a.x);
+    double dy = (double)(ann.b.y - ann.a.y);
+    if (std::hypot(dx, dy) < 1e-3) return 0;
+    double deg = std::atan2(-dy, dx) * (180.0 / 3.14159265358979323846);
+    int d = (int)std::lround(deg) % 360;
+    if (d < 0) d += 360;
+    return d;
 }
 
 // ---------------------------------------------------------------- 取色器颜色格式化
@@ -1857,6 +1995,10 @@ void CommitEdit(bool keep) {
         a.color = kPalette[g_ov->colorIdx];
         a.fontSize = kTextSizes[g_ov->textSizeIdx];
         g_ov->items.push_back(a);
+        OverlayState::AnnUndoEntry ue;
+        ue.kind = OverlayState::AnnUndoEntry::ADD;
+        ue.index = (int)g_ov->items.size() - 1;
+        g_ov->undoStack.push_back(ue);
         ZLog(L"[ov] text committed len=%d size=%d", (int)a.text.size(), a.fontSize);
     }
     if (g_ov->hwnd) {
@@ -1913,10 +2055,28 @@ void PaintOverlay(HWND hwnd) {
         }
 
         if (showLockedSel) {
-            DrawAnnotations(dc, g_ov->items, POINT{-g_ov->vs.left, -g_ov->vs.top});
+            POINT annOff{-g_ov->vs.left, -g_ov->vs.top};
+            DrawAnnotations(dc, g_ov->items, annOff);
             if (g_ov->drawing) {
                 std::vector<Ann> one{g_ov->draft};
-                DrawAnnotations(dc, one, POINT{-g_ov->vs.left, -g_ov->vs.top});
+                DrawAnnotations(dc, one, annOff);
+            }
+            if (g_ov->phase == 2 && !g_ov->drawing) {
+                if (IsValidArrowIndex(g_ov, g_ov->selectedAnn)) {
+                    ArrowHit hHit =
+                        (g_ov->hoverAnn == g_ov->selectedAnn) ? g_ov->hoverAnnHit : ArrowHit::None;
+                    ArrowHit aHit =
+                        (g_ov->annDragIdx == g_ov->selectedAnn) ? g_ov->annDragMode : ArrowHit::None;
+                    DrawArrowControls(dc, g_ov->items[g_ov->selectedAnn], annOff, hHit, aHit, true);
+                }
+                if (IsValidArrowIndex(g_ov, g_ov->hoverAnn) &&
+                    g_ov->hoverAnn != g_ov->selectedAnn &&
+                    g_ov->hoverAnnHit != ArrowHit::None &&
+                    g_ov->annDragMode == ArrowHit::None &&
+                    (g_ov->tool == TOOL_ARROW || g_ov->tool == TOOL_NONE)) {
+                    DrawArrowControls(dc, g_ov->items[g_ov->hoverAnn], annOff, g_ov->hoverAnnHit,
+                                      ArrowHit::None, false);
+                }
             }
             if (g_ov->hEdit) DrawLiveEdit(dc);
         }
@@ -1989,6 +2149,13 @@ void PaintOverlay(HWND hwnd) {
             } else {
                 swprintf(label, 112, L"%d × %d  ·  单击选中区域", w, h);
             }
+        } else if (g_ov->annDragMode == ArrowHit::Tail || g_ov->annDragMode == ArrowHit::Tip) {
+            int deg = IsValidArrowIndex(g_ov, g_ov->annDragIdx)
+                          ? ArrowAngleDeg(g_ov->items[g_ov->annDragIdx])
+                          : 0;
+            swprintf(label, 112, L"%d × %d  ·  旋转箭头 %d° · 按住 Shift 15° 对齐", w, h, deg);
+        } else if (g_ov->annDragMode == ArrowHit::Body) {
+            swprintf(label, 112, L"%d × %d  ·  正在移动箭头", w, h);
         } else if (g_ov->imgTrBusy) {
             swprintf(label, 112, L"%d × %d  ·  正在原位翻译图内文字…", w, h);
         } else if (!g_ov->imgTrNote.empty()) {
@@ -1997,6 +2164,8 @@ void PaintOverlay(HWND hwnd) {
             swprintf(label, 112, L"%d × %d  ·  已图译 (按 G 切回原图)", w, h);
         } else if (g_ov->imgTrHasCache) {
             swprintf(label, 112, L"%d × %d  ·  原图 (按 G 显示译文)", w, h);
+        } else if (IsValidArrowIndex(g_ov, g_ov->selectedAnn)) {
+            swprintf(label, 112, L"%d × %d  ·  拖 + 移动箭头 · 拖底部旋转 · Del 删除", w, h);
         } else {
             swprintf(label, 112, L"%d × %d", w, h);
         }
@@ -2259,8 +2428,13 @@ void SetActiveTool(int newTool) {
     RECT oldSub = g_ov->subBarRect;
     RECT oldLoupe = g_ov->loupeRect;
     RECT oldSel = DecorExpandedRect(g_ov->sel);
+    bool hadSelArrow = IsValidArrowIndex(g_ov, g_ov->selectedAnn);
+    Ann prevSelArrow = hadSelArrow ? g_ov->items[g_ov->selectedAnn] : Ann{};
 
     g_ov->tool = (g_ov->tool == newTool) ? TOOL_NONE : newTool;
+    if (g_ov->tool != TOOL_ARROW) {
+        ClearArrowInteraction(g_ov);
+    }
     g_ov->imgSearchSubOpen = false;
     g_ov->hoverSub = 0;
     g_ov->pressedSub = 0;
@@ -2292,6 +2466,10 @@ void SetActiveTool(int newTool) {
         InflateRect(&nl, 4, 4);
         InvalidateClientRect(g_ov->hwnd, nl);
     }
+    if (hadSelArrow) {
+        RECT ar = ArrowDirtyRect(prevSelArrow, POINT{-g_ov->vs.left, -g_ov->vs.top}, 30);
+        UnionRect(&oldSel, &oldSel, &ar);
+    }
     InvalidateClientRect(g_ov->hwnd, oldSel);
 }
 
@@ -2306,6 +2484,15 @@ void ExecuteSubButton(int id) {
                 RECT er = g_ov->editVisualRect;
                 InflateRect(&er, 8, 8);
                 InvalidateClientRect(g_ov->hwnd, er);
+            } else if (IsValidArrowIndex(g_ov, g_ov->selectedAnn) &&
+                       g_ov->items[g_ov->selectedAnn].color != kPalette[sb.value]) {
+                OverlayState::AnnUndoEntry ue;
+                ue.kind = OverlayState::AnnUndoEntry::MODIFY;
+                ue.index = g_ov->selectedAnn;
+                ue.prev = g_ov->items[g_ov->selectedAnn];
+                g_ov->undoStack.push_back(ue);
+                g_ov->items[g_ov->selectedAnn].color = kPalette[sb.value];
+                InvalidateArrowState(g_ov->hwnd, g_ov, &g_ov->items[g_ov->selectedAnn]);
             }
         } else if (sb.kind == SUB_SIZE) {
             if (g_ov->tool == TOOL_TEXT) {
@@ -2322,6 +2509,18 @@ void ExecuteSubButton(int id) {
                 g_ov->mosaicIdx = sb.value;
             } else {
                 g_ov->strokeIdx = sb.value;
+                if (g_ov->tool == TOOL_ARROW && IsValidArrowIndex(g_ov, g_ov->selectedAnn) &&
+                    g_ov->items[g_ov->selectedAnn].width != kStrokeWidths[sb.value]) {
+                    OverlayState::AnnUndoEntry ue;
+                    ue.kind = OverlayState::AnnUndoEntry::MODIFY;
+                    ue.index = g_ov->selectedAnn;
+                    ue.prev = g_ov->items[g_ov->selectedAnn];
+                    g_ov->undoStack.push_back(ue);
+                    Ann before = g_ov->items[g_ov->selectedAnn];
+                    g_ov->items[g_ov->selectedAnn].width = kStrokeWidths[sb.value];
+                    InvalidateArrowState(g_ov->hwnd, g_ov, &before,
+                                         &g_ov->items[g_ov->selectedAnn]);
+                }
             }
             InvalidateToolbarArea(g_ov->hwnd);
         } else if (sb.kind == SUB_PICKFMT) {
@@ -2401,6 +2600,11 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetCursor(LoadCursorW(NULL, IDC_ARROW));
                 return TRUE;
             }
+            if (st->annDragMode != ArrowHit::None) {
+                SetCursor(LoadCursorW(NULL, (st->annDragMode == ArrowHit::Body) ? IDC_SIZEALL
+                                                                                : IDC_HAND));
+                return TRUE;
+            }
             if (st->tool == TOOL_PICKER) {
                 SetCursor(LoadCursorW(NULL, IDC_CROSS));
                 return TRUE;
@@ -2409,9 +2613,31 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetCursor(LoadCursorW(NULL, IDC_IBEAM));
                 return TRUE;
             }
+            if (st->tool == TOOL_ARROW && !st->drawing) {
+                ArrowHit ah = HitTestArrowItems(st, pt, nullptr);
+                if (ah == ArrowHit::Body) {
+                    SetCursor(LoadCursorW(NULL, IDC_SIZEALL));
+                    return TRUE;
+                }
+                if (ah == ArrowHit::Tail || ah == ArrowHit::Tip) {
+                    SetCursor(LoadCursorW(NULL, IDC_HAND));
+                    return TRUE;
+                }
+            }
             if (st->tool == TOOL_NONE) {
                 int h = (st->selDragMode != HIT_NONE) ? st->selDragMode
                                                       : HitTestSelection(st->sel, pt);
+                if (st->selDragMode == HIT_NONE && (h == HIT_NONE || h == HIT_MOVE)) {
+                    ArrowHit ah = HitTestArrowItems(st, pt, nullptr);
+                    if (ah == ArrowHit::Body) {
+                        SetCursor(LoadCursorW(NULL, IDC_SIZEALL));
+                        return TRUE;
+                    }
+                    if (ah == ArrowHit::Tail || ah == ArrowHit::Tip) {
+                        SetCursor(LoadCursorW(NULL, IDC_HAND));
+                        return TRUE;
+                    }
+                }
                 SetCursor(LoadCursorW(NULL, CursorForSelHit(h)));
                 return TRUE;
             }
@@ -2437,6 +2663,8 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 st->phase = 1;
                 st->dragMoved = true;
                 st->items.clear();
+                st->undoStack.clear();
+                ClearArrowInteraction(st);
                 ClearImgTranslate(st);
                 st->tool = TOOL_NONE;
                 st->imgSearchSubOpen = false;
@@ -2518,6 +2746,47 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        // 2.5) 箭头整体移动 / 底部旋转 / 尖端微调
+        if (st->annDragMode != ArrowHit::None && IsValidArrowIndex(st, st->annDragIdx)) {
+            Ann& ann = st->items[st->annDragIdx];
+            Ann before = ann;
+            POINT sp{pt.x + st->vs.left, pt.y + st->vs.top};
+            RECT bounds = st->annDragStartedInsideSel ? SelScreenRect() : st->vs;
+
+            if (st->annDragMode == ArrowHit::Body) {
+                int dx = sp.x - st->annDragStartScreen.x;
+                int dy = sp.y - st->annDragStartScreen.y;
+                int minX = std::min(st->annDragOrig.a.x, st->annDragOrig.b.x);
+                int maxX = std::max(st->annDragOrig.a.x, st->annDragOrig.b.x);
+                int minY = std::min(st->annDragOrig.a.y, st->annDragOrig.b.y);
+                int maxY = std::max(st->annDragOrig.a.y, st->annDragOrig.b.y);
+                if (maxX - minX <= bounds.right - bounds.left) {
+                    dx = std::max<int>(bounds.left - minX, std::min<int>(bounds.right - maxX, dx));
+                }
+                if (maxY - minY <= bounds.bottom - bounds.top) {
+                    dy = std::max<int>(bounds.top - minY, std::min<int>(bounds.bottom - maxY, dy));
+                }
+                ann.a = POINT{st->annDragOrig.a.x + dx, st->annDragOrig.a.y + dy};
+                ann.b = POINT{st->annDragOrig.b.x + dx, st->annDragOrig.b.y + dy};
+                if (dx != 0 || dy != 0) st->annDragMoved = true;
+            } else if (st->annDragMode == ArrowHit::Tail) {
+                bool snap15 = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                ann.a = ComputeAdjustedArrowEndpoint(st->annDragOrig.b, sp, bounds, snap15,
+                                                     before.a);
+                if (ann.a.x != st->annDragOrig.a.x || ann.a.y != st->annDragOrig.a.y)
+                    st->annDragMoved = true;
+            } else if (st->annDragMode == ArrowHit::Tip) {
+                bool snap15 = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                ann.b = ComputeAdjustedArrowEndpoint(st->annDragOrig.a, sp, bounds, snap15,
+                                                     before.b);
+                if (ann.b.x != st->annDragOrig.b.x || ann.b.y != st->annDragOrig.b.y)
+                    st->annDragMoved = true;
+            }
+
+            InvalidateArrowState(hwnd, st, &before, &ann, st->annDragMode == ArrowHit::Tail);
+            return 0;
+        }
+
         // 3) 悬停识窗
         if (st->phase == 0) {
             bool hadOld = st->hasHoverWin;
@@ -2547,7 +2816,11 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         // 5) 标注绘制中
         if (st->drawing) {
-            st->draft.b = POINT{pt.x + st->vs.left, pt.y + st->vs.top};
+            POINT sp{pt.x + st->vs.left, pt.y + st->vs.top};
+            if (st->draft.type == AnnType::Arrow && (GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+                sp = ComputeAdjustedArrowEndpoint(st->draft.a, sp, st->vs, true, st->draft.b);
+            }
+            st->draft.b = sp;
             RECT selDirty = st->sel;
             InflateRect(&selDirty, 24, 24);
             InvalidateClientRect(hwnd, selDirty);
@@ -2637,6 +2910,33 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     InvalidateClientRect(hwnd, dirty);
                 }
             }
+
+            // 箭头悬停命中检测（更新 + 移动柄 / 底部旋转柄高亮反馈）
+            if (st->tool == TOOL_ARROW || st->tool == TOOL_NONE) {
+                int prevHoverAnn = st->hoverAnn;
+                ArrowHit prevHoverHit = st->hoverAnnHit;
+                int newHoverAnn = -1;
+                ArrowHit newHoverHit = ArrowHit::None;
+                if (!PointInAnyToolbar(pt)) {
+                    bool onSelBorder = false;
+                    if (st->tool == TOOL_NONE) {
+                        int sh = HitTestSelection(st->sel, pt);
+                        onSelBorder = (sh != HIT_NONE && sh != HIT_MOVE);
+                    }
+                    if (!onSelBorder) {
+                        newHoverHit = HitTestArrowItems(st, pt, &newHoverAnn);
+                    }
+                }
+                if (newHoverAnn != prevHoverAnn || newHoverHit != prevHoverHit) {
+                    st->hoverAnn = newHoverAnn;
+                    st->hoverAnnHit = newHoverHit;
+                    const Ann* a1 =
+                        IsValidArrowIndex(st, prevHoverAnn) ? &st->items[prevHoverAnn] : nullptr;
+                    const Ann* a2 =
+                        IsValidArrowIndex(st, newHoverAnn) ? &st->items[newHoverAnn] : nullptr;
+                    InvalidateArrowState(hwnd, st, a1, a2);
+                }
+            }
         }
         return 0;
     }
@@ -2676,9 +2976,39 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
 
-            // 无标注工具时：选区内拖动平移、边框 8 手柄缩放，单击/长按不再消失！
+            // 无标注工具时：优先边框 8 手柄缩放；选区内命中已有箭头可直接移动/旋转；空白区拖动平移选区
             if (st->tool == TOOL_NONE) {
                 int hit = HitTestSelection(st->sel, pt);
+                if (hit == HIT_NONE || hit == HIT_MOVE) {
+                    int arrowIdx = -1;
+                    ArrowHit ah = HitTestArrowItems(st, pt, &arrowIdx);
+                    if (ah != ArrowHit::None && IsValidArrowIndex(st, arrowIdx)) {
+                        int prevSel = st->selectedAnn;
+                        st->selectedAnn = arrowIdx;
+                        st->hoverAnn = arrowIdx;
+                        st->hoverAnnHit = ah;
+                        st->annDragIdx = arrowIdx;
+                        st->annDragMode = ah;
+                        st->annDragStartScreen = POINT{pt.x + st->vs.left, pt.y + st->vs.top};
+                        st->annDragOrig = st->items[arrowIdx];
+                        st->annDragMoved = false;
+                        RECT selScr = SelScreenRect();
+                        st->annDragStartedInsideSel =
+                            PtInRect(&selScr, st->annDragOrig.a) &&
+                            PtInRect(&selScr, st->annDragOrig.b);
+                        SetCapture(hwnd);
+                        const Ann* prevAnn =
+                            IsValidArrowIndex(st, prevSel) ? &st->items[prevSel] : nullptr;
+                        InvalidateArrowState(hwnd, st, prevAnn, &st->items[arrowIdx],
+                                             ah == ArrowHit::Tail);
+                        return 0;
+                    }
+                }
+                if (IsValidArrowIndex(st, st->selectedAnn)) {
+                    Ann prev = st->items[st->selectedAnn];
+                    ClearArrowInteraction(st);
+                    InvalidateArrowState(hwnd, st, &prev);
+                }
                 if (hit != HIT_NONE) {
                     st->selDragMode = hit;
                     st->selDragMoved = false;
@@ -2692,6 +3022,38 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 st->p0 = st->p1 = pt;
                 SetCapture(hwnd);
                 return 0;
+            }
+
+            // 箭头工具：先检测是否命中已有箭头的 + 移动区域 / 底部旋转柄 / 尖端柄
+            if (st->tool == TOOL_ARROW) {
+                int arrowIdx = -1;
+                ArrowHit ah = HitTestArrowItems(st, pt, &arrowIdx);
+                if (ah != ArrowHit::None && IsValidArrowIndex(st, arrowIdx)) {
+                    int prevSel = st->selectedAnn;
+                    st->selectedAnn = arrowIdx;
+                    st->hoverAnn = arrowIdx;
+                    st->hoverAnnHit = ah;
+                    st->annDragIdx = arrowIdx;
+                    st->annDragMode = ah;
+                    st->annDragStartScreen = POINT{pt.x + st->vs.left, pt.y + st->vs.top};
+                    st->annDragOrig = st->items[arrowIdx];
+                    st->annDragMoved = false;
+                    RECT selScr = SelScreenRect();
+                    st->annDragStartedInsideSel =
+                        PtInRect(&selScr, st->annDragOrig.a) &&
+                        PtInRect(&selScr, st->annDragOrig.b);
+                    SetCapture(hwnd);
+                    const Ann* prevAnn =
+                        IsValidArrowIndex(st, prevSel) ? &st->items[prevSel] : nullptr;
+                    InvalidateArrowState(hwnd, st, prevAnn, &st->items[arrowIdx],
+                                         ah == ArrowHit::Tail);
+                    return 0;
+                }
+                if (IsValidArrowIndex(st, st->selectedAnn)) {
+                    Ann prev = st->items[st->selectedAnn];
+                    ClearArrowInteraction(st);
+                    InvalidateArrowState(hwnd, st, &prev);
+                }
             }
 
             // 标注工具模式
@@ -2768,9 +3130,35 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             st->selDragMode = HIT_NONE;
             return 0;
         }
+        if (st->annDragMode != ArrowHit::None) {
+            ArrowHit finishedMode = st->annDragMode;
+            int idx = st->annDragIdx;
+            Ann orig = st->annDragOrig;
+            bool moved = st->annDragMoved;
+            st->annDragMode = ArrowHit::None;
+            st->annDragIdx = -1;
+            st->annDragMoved = false;
+            st->annDragStartedInsideSel = false;
+
+            if (moved && IsValidArrowIndex(st, idx) &&
+                (st->items[idx].a.x != orig.a.x || st->items[idx].a.y != orig.a.y ||
+                 st->items[idx].b.x != orig.b.x || st->items[idx].b.y != orig.b.y)) {
+                OverlayState::AnnUndoEntry ue;
+                ue.kind = OverlayState::AnnUndoEntry::MODIFY;
+                ue.index = idx;
+                ue.prev = orig;
+                st->undoStack.push_back(ue);
+                ZLog(L"[ov] arrow adjusted idx=%d mode=%d", idx, (int)finishedMode);
+            }
+            st->hoverAnnHit = HitTestArrowItems(st, pt, &st->hoverAnn);
+            const Ann* curAnn = IsValidArrowIndex(st, idx) ? &st->items[idx] : nullptr;
+            InvalidateArrowState(hwnd, st, &orig, curAnn, finishedMode == ArrowHit::Tail);
+            return 0;
+        }
         if (st->drawing) {
             st->drawing = false;
             RECT r = NormalizePointRect(st->draft.a, st->draft.b);
+            bool added = false;
             if (r.right - r.left > 3 || r.bottom - r.top > 3) {
                 if (st->draft.type == AnnType::Mosaic) {
                     if (r.right - r.left > 3 && r.bottom - r.top > 3) {
@@ -2778,15 +3166,27 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                                                  st->draft.block);
                         st->draft.cached = !st->draft.patch.empty();
                         st->items.push_back(st->draft);
+                        added = true;
                     }
                 } else {
                     st->items.push_back(st->draft);
+                    added = true;
+                }
+                if (added) {
+                    OverlayState::AnnUndoEntry ue;
+                    ue.kind = OverlayState::AnnUndoEntry::ADD;
+                    ue.index = (int)st->items.size() - 1;
+                    st->undoStack.push_back(ue);
+                    if (st->draft.type == AnnType::Arrow) {
+                        st->selectedAnn = (int)st->items.size() - 1;
+                        st->hoverAnnHit = HitTestArrowItems(st, pt, &st->hoverAnn);
+                    }
                 }
                 ZLog(L"[ov] ann type=%d items=%d", (int)st->draft.type, (int)st->items.size());
             }
-            RECT selDirty = st->sel;
-            InflateRect(&selDirty, 24, 24);
-            InvalidateClientRect(hwnd, selDirty);
+            const Ann* selAnn =
+                IsValidArrowIndex(st, st->selectedAnn) ? &st->items[st->selectedAnn] : nullptr;
+            InvalidateArrowState(hwnd, st, selAnn);
             return 0;
         }
         if (st->phase == 1) {
@@ -2893,6 +3293,20 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_RBUTTONDOWN: {
         if (!st) break;
+        if (st->annDragMode != ArrowHit::None) {
+            int idx = st->annDragIdx;
+            ArrowHit oldMode = st->annDragMode;
+            Ann cur = IsValidArrowIndex(st, idx) ? st->items[idx] : Ann{};
+            if (IsValidArrowIndex(st, idx)) st->items[idx] = st->annDragOrig;
+            st->annDragMode = ArrowHit::None;
+            st->annDragIdx = -1;
+            st->annDragMoved = false;
+            ReleaseCapture();
+            InvalidateArrowState(hwnd, st, &cur,
+                                 IsValidArrowIndex(st, idx) ? &st->items[idx] : nullptr,
+                                 oldMode == ArrowHit::Tail);
+            return 0;
+        }
         if (st->hEdit) {
             CommitEdit(false);
             return 0;
@@ -2908,6 +3322,8 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             st->selDragMode = HIT_NONE;
             st->reselectPending = false;
             st->items.clear();
+            st->undoStack.clear();
+            ClearArrowInteraction(st);
             ClearImgTranslate(st);
             st->tool = TOOL_NONE;
             st->imgSearchSubOpen = false;
@@ -2940,6 +3356,20 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         };
 
         if (wp == VK_ESCAPE) {
+            if (st->annDragMode != ArrowHit::None) {
+                int idx = st->annDragIdx;
+                ArrowHit oldMode = st->annDragMode;
+                Ann cur = IsValidArrowIndex(st, idx) ? st->items[idx] : Ann{};
+                if (IsValidArrowIndex(st, idx)) st->items[idx] = st->annDragOrig;
+                st->annDragMode = ArrowHit::None;
+                st->annDragIdx = -1;
+                st->annDragMoved = false;
+                ReleaseCapture();
+                InvalidateArrowState(hwnd, st, &cur,
+                                     IsValidArrowIndex(st, idx) ? &st->items[idx] : nullptr,
+                                     oldMode == ArrowHit::Tail);
+                return 0;
+            }
             if (st->hEdit) {
                 CommitEdit(false);
                 return 0;
@@ -2971,11 +3401,56 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
-        // 方向键 1px 微调选区（Shift+方向键微调宽高）
+        // Delete / Backspace 删除当前选中的箭头
+        if (!st->hEdit && (wp == VK_DELETE || wp == VK_BACK) &&
+            IsValidArrowIndex(st, st->selectedAnn)) {
+            int idx = st->selectedAnn;
+            Ann removed = st->items[idx];
+            OverlayState::AnnUndoEntry ue;
+            ue.kind = OverlayState::AnnUndoEntry::DELETE_ANN;
+            ue.index = idx;
+            ue.prev = removed;
+            st->undoStack.push_back(ue);
+            st->items.erase(st->items.begin() + idx);
+            ClearArrowInteraction(st);
+            InvalidateArrowState(hwnd, st, &removed);
+            return 0;
+        }
+
+        // 方向键：若已选中箭头则 1px/5px 微调箭头位置，否则 1px 微调选区（Shift+方向键微调宽高）
         if (!st->hEdit && (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_UP || wp == VK_DOWN)) {
             int step = ctrlDown ? 5 : 1;
             int dx = (wp == VK_LEFT) ? -step : (wp == VK_RIGHT ? step : 0);
             int dy = (wp == VK_UP) ? -step : (wp == VK_DOWN ? step : 0);
+            if (!shiftDown && IsValidArrowIndex(st, st->selectedAnn)) {
+                int idx = st->selectedAnn;
+                Ann& ann = st->items[idx];
+                Ann before = ann;
+                RECT selScr = SelScreenRect();
+                bool inside = PtInRect(&selScr, ann.a) && PtInRect(&selScr, ann.b);
+                RECT bounds = inside ? selScr : st->vs;
+                int minX = std::min(ann.a.x, ann.b.x), maxX = std::max(ann.a.x, ann.b.x);
+                int minY = std::min(ann.a.y, ann.b.y), maxY = std::max(ann.a.y, ann.b.y);
+                if (maxX - minX <= bounds.right - bounds.left) {
+                    dx = std::max<int>(bounds.left - minX, std::min<int>(bounds.right - maxX, dx));
+                }
+                if (maxY - minY <= bounds.bottom - bounds.top) {
+                    dy = std::max<int>(bounds.top - minY, std::min<int>(bounds.bottom - maxY, dy));
+                }
+                if (dx != 0 || dy != 0) {
+                    OverlayState::AnnUndoEntry ue;
+                    ue.kind = OverlayState::AnnUndoEntry::MODIFY;
+                    ue.index = idx;
+                    ue.prev = before;
+                    st->undoStack.push_back(ue);
+                    ann.a.x += dx;
+                    ann.a.y += dy;
+                    ann.b.x += dx;
+                    ann.b.y += dy;
+                    InvalidateArrowState(hwnd, st, &before, &ann);
+                }
+                return 0;
+            }
             RECT oldSel = st->sel;
             RECT oldBar = ToolbarRect();
             RECT oldSub = st->subBarRect;
@@ -3009,11 +3484,44 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         if (wp == 'Z' && ctrlDown && !altDown && !shiftDown) {
-            if (!st->items.empty()) {
+            if (!st->undoStack.empty()) {
+                OverlayState::AnnUndoEntry ue = st->undoStack.back();
+                st->undoStack.pop_back();
+                Ann dirtyA{}, dirtyB{};
+                bool hasA = false, hasB = false;
+                if (ue.kind == OverlayState::AnnUndoEntry::ADD) {
+                    if (ue.index >= 0 && ue.index < (int)st->items.size()) {
+                        dirtyA = st->items[ue.index];
+                        hasA = true;
+                        st->items.erase(st->items.begin() + ue.index);
+                        if (st->selectedAnn == ue.index) st->selectedAnn = -1;
+                        else if (st->selectedAnn > ue.index) --st->selectedAnn;
+                    }
+                } else if (ue.kind == OverlayState::AnnUndoEntry::MODIFY) {
+                    if (ue.index >= 0 && ue.index < (int)st->items.size()) {
+                        dirtyA = st->items[ue.index];
+                        hasA = true;
+                        st->items[ue.index] = ue.prev;
+                        dirtyB = ue.prev;
+                        hasB = true;
+                        if (st->items[ue.index].type == AnnType::Arrow)
+                            st->selectedAnn = ue.index;
+                    }
+                } else if (ue.kind == OverlayState::AnnUndoEntry::DELETE_ANN) {
+                    int ins = std::max(0, std::min((int)st->items.size(), ue.index));
+                    st->items.insert(st->items.begin() + ins, ue.prev);
+                    dirtyA = ue.prev;
+                    hasA = true;
+                    if (ue.prev.type == AnnType::Arrow) st->selectedAnn = ins;
+                }
+                st->hoverAnn = -1;
+                st->hoverAnnHit = ArrowHit::None;
+                InvalidateArrowState(hwnd, st, hasA ? &dirtyA : nullptr, hasB ? &dirtyB : nullptr);
+            } else if (!st->items.empty()) {
+                Ann removed = st->items.back();
                 st->items.pop_back();
-                RECT selDirty = st->sel;
-                InflateRect(&selDirty, 24, 24);
-                InvalidateClientRect(hwnd, selDirty);
+                if (st->selectedAnn >= (int)st->items.size()) st->selectedAnn = -1;
+                InvalidateArrowState(hwnd, st, &removed);
             } else if (st->imgTrActive) {
                 st->imgTrActive = false;
                 RefreshImgTranslateVisuals(st);

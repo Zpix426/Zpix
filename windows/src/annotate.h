@@ -20,6 +20,20 @@ struct Ann {
 // 在 dc 上按屏幕坐标绘制（offset 用于导出时平移）
 void DrawAnnotations(HDC dc, const std::vector<Ann>& items, POINT offset);
 
+enum class ArrowHit { None = 0, Tail, Tip, Body };
+
+// 检测点 pt（与 ann.a / ann.b 同坐标系）是否命中箭头区域或端点控制柄
+ArrowHit HitTestArrow(const Ann& ann, POINT pt, float handleRadius = 11.0f,
+                      bool checkCenterGrip = true);
+
+// 计算箭头含控制柄在内的重绘脏矩形（目标坐标系 = ann 坐标 + offset）
+RECT ArrowDirtyRect(const Ann& ann, POINT offset, int pad = 28);
+
+// 仅在截图覆盖层预览时绘制箭头操控手柄（中部 + 十字移动柄、底部旋转柄、尖端指向柄）
+// 不参与 RenderSelection / RenderSelectionFromCrop 导出，确保最终图片无手柄残留
+void DrawArrowControls(HDC dc, const Ann& ann, POINT offset, ArrowHit hoverHit, ArrowHit activeHit,
+                       bool selected = true);
+
 // 把 shot 的 sel 区域 + 标注合成为一张图
 Bitmap32 RenderSelection(const Bitmap32& shot, RECT sel, const std::vector<Ann>& items);
 
