@@ -49,7 +49,8 @@ const COLORREF kPalette[6] = {
 };
 const int kStrokeWidths[3] = {2, 4, 6};
 const int kTextSizes[3] = {16, 22, 32};
-const int kMosaicBlocks[3] = {6, 10, 16};
+const int kMosaicBlocks[3] = {6, 10, 14};
+const int kMosaicBrushRadii[3] = {10, 18, 30};
 const wchar_t* kPickerFmtLabels[6] = {L"HEX", L"HEXA", L"RGB", L"RGBA", L"HSL", L"HSLA"};
 
 enum BtnId {
@@ -183,6 +184,7 @@ struct OverlayState {
     int tool = TOOL_NONE;
     bool drawing = false;
     Ann draft;
+    std::unordered_set<uint64_t> draftMosaicKeys;
     int selectedAnn = -1;
     int hoverAnn = -1;
     ArrowHit hoverAnnHit = ArrowHit::None;
@@ -195,7 +197,7 @@ struct OverlayState {
     int colorIdx = 0;       // 0..5 -> kPalette
     int strokeIdx = 1;      // 0..2 -> 2 / 4 / 6
     int textSizeIdx = 1;    // 0..2 -> 16 / 22 / 32
-    int mosaicIdx = 1;      // 0..2 -> 6 / 10 / 16
+    int mosaicIdx = 0;      // 0..2 -> 细 / 中 / 粗（涂抹画笔半径 & 块大小），默认细
     int pickerFmt = 0;      // 0..5 -> HEX/HEXA/RGB/RGBA/HSL/HSLA
 
     // 主工具栏 & 二级属性条
@@ -212,10 +214,11 @@ struct OverlayState {
     bool imgSearchSubOpen = false;
     RECT tipRect{};
 
-    // 取色放大镜
+    // 取色放大镜 & 马赛克画笔光标
     POINT mousePt{};
     bool hasMousePt = false;
     RECT loupeRect{};
+    RECT mosaicCursorRect{};
 
     // 透明背景实时文字编辑
     HWND hEdit = nullptr;
@@ -2177,6 +2180,8 @@ void PaintOverlay(HWND hwnd) {
                    g_ov->hoverAnnHit != ArrowHit::None &&
                    (g_ov->tool == TOOL_ARROW || g_ov->tool == TOOL_NONE)) {
             swprintf(label, 112, L"%d × %d  ·  拖 + 移动箭头 · 拖底部旋转 · Del 删除", w, h);
+        } else if (g_ov->tool == TOOL_MOSAIC) {
+            swprintf(label, 112, L"%d × %d  ·  按住左键涂抹马赛克 · 滚轮调画笔大小", w, h);
         } else {
             swprintf(label, 112, L"%d × %d", w, h);
         }
@@ -2219,6 +2224,11 @@ void PaintOverlay(HWND hwnd) {
     if (g_ov->phase == 2 && g_ov->tool == TOOL_PICKER) {
         DrawColorLoupe(dc);
     }
+    if (g_ov->phase == 2 && g_ov->tool == TOOL_MOSAIC && g_ov->hasMousePt &&
+        g_ov->mosaicCursorRect.right > g_ov->mosaicCursorRect.left) {
+        DrawMosaicBrushRing(dc, g_ov->mousePt, kMosaicBrushRadii[g_ov->mosaicIdx],
+                            g_ov->drawing && g_ov->draft.type == AnnType::Mosaic);
+    }
 
     RestoreDC(dc, saved);
 
@@ -2253,53 +2263,49 @@ static void ClearImgTranslate(OverlayState* st) {
     }
 }
 
-static Bitmap32 MakeOverlayMosaicPatch(OverlayState* st, POINT aScreen, POINT bScreen, int block) {
-    if (!st || !st->imgTrActive || !st->imgTrHasCache || st->imgTrPatch.empty()) {
-        return MakeMosaicPatch(st->shot, aScreen, bScreen, block);
-    }
-    RECT rScreen = NormalizePointRect(aScreen, bScreen);
-    RECT rClient = rScreen;
-    OffsetRect(&rClient, -st->vs.left, -st->vs.top);
+static uint32_t OverlayBasePixelSampler(void* ctx, int screenX, int screenY) {
+    const OverlayState* st = (const OverlayState*)ctx;
+    if (!st || st->shot.empty()) return 0xFF000000u;
+    int cx = screenX - st->vs.left;
+    int cy = screenY - st->vs.top;
+    if (cx < 0) cx = 0;
+    else if (cx >= st->shot.w) cx = st->shot.w - 1;
+    if (cy < 0) cy = 0;
+    else if (cy >= st->shot.h) cy = st->shot.h - 1;
 
-    RECT inter{};
-    if (!IntersectRect(&inter, &rClient, &st->imgTrSel)) {
-        return MakeMosaicPatch(st->shot, aScreen, bScreen, block);
-    }
-
-    int w = rClient.right - rClient.left;
-    int h = rClient.bottom - rClient.top;
-    if (w <= 0 || h <= 0) return Bitmap32{};
-
-    Bitmap32 out;
-    out.w = w;
-    out.h = h;
-    out.px.resize((size_t)w * h, 0xFF000000u);
-    for (int y = 0; y < h; ++y) {
-        int cy = rClient.top + y;
-        if (cy < 0 || cy >= st->shot.h) continue;
-        uint32_t* dstRow = out.row(y);
-        for (int x = 0; x < w; ++x) {
-            int cx = rClient.left + x;
-            if (cx < 0 || cx >= st->shot.w) continue;
-            if (cx >= st->imgTrSel.left && cx < st->imgTrSel.right && cy >= st->imgTrSel.top &&
-                cy < st->imgTrSel.bottom) {
-                int lx = cx - st->imgTrSel.left;
-                int ly = cy - st->imgTrSel.top;
-                if (lx >= 0 && lx < st->imgTrPatch.w && ly >= 0 && ly < st->imgTrPatch.h) {
-                    dstRow[x] = st->imgTrPatch.row(ly)[lx];
-                    continue;
-                }
-            }
-            dstRow[x] = st->shot.row(cy)[cx];
+    if (st->imgTrActive && st->imgTrHasCache && !st->imgTrPatch.empty() &&
+        cx >= st->imgTrSel.left && cx < st->imgTrSel.right && cy >= st->imgTrSel.top &&
+        cy < st->imgTrSel.bottom) {
+        int lx = cx - st->imgTrSel.left;
+        int ly = cy - st->imgTrSel.top;
+        if (lx >= 0 && lx < st->imgTrPatch.w && ly >= 0 && ly < st->imgTrPatch.h) {
+            return st->imgTrPatch.row(ly)[lx];
         }
     }
-    RECT local{0, 0, w, h};
-    ApplyMosaic(out, local, block);
-    return out;
+    return st->shot.row(cy)[cx];
+}
+
+static RECT ComputeMosaicCursorRect(OverlayState* st, POINT ptClient) {
+    if (!st || st->phase != 2 || st->tool != TOOL_MOSAIC) return RECT{};
+    if (!st->drawing && (PointInAnyToolbar(ptClient) || !PtInRect(&st->sel, ptClient))) {
+        return RECT{};
+    }
+    int r = kMosaicBrushRadii[st->mosaicIdx] + 4;
+    return RECT{ptClient.x - r, ptClient.y - r, ptClient.x + r + 1, ptClient.y + r + 1};
+}
+
+static void RefreshOverlayMosaicColors(OverlayState* st) {
+    if (!st) return;
+    for (auto& it : st->items) {
+        if (it.type == AnnType::Mosaic && !it.mosaicTiles.empty()) {
+            ResampleMosaicTiles(it, OverlayBasePixelSampler, st);
+        }
+    }
 }
 
 static void RefreshImgTranslateVisuals(OverlayState* st) {
     if (!st || !st->hwnd) return;
+    RefreshOverlayMosaicColors(st);
     RECT oldBar = ToolbarRect();
     RECT oldTip = st->tipRect;
     LayoutToolbar();
@@ -2438,6 +2444,7 @@ void SetActiveTool(int newTool) {
 
     RECT oldSub = g_ov->subBarRect;
     RECT oldLoupe = g_ov->loupeRect;
+    RECT oldMosaicCur = g_ov->mosaicCursorRect;
     RECT oldSel = DecorExpandedRect(g_ov->sel);
     bool hadSelArrow = IsValidArrowIndex(g_ov, g_ov->selectedAnn);
     Ann prevSelArrow = hadSelArrow ? g_ov->items[g_ov->selectedAnn] : Ann{};
@@ -2453,18 +2460,21 @@ void SetActiveTool(int newTool) {
     g_ov->pressedSub = 0;
     LayoutSubToolbar();
 
-    if (g_ov->tool == TOOL_PICKER) {
+    if (g_ov->tool == TOOL_PICKER || g_ov->tool == TOOL_MOSAIC) {
         POINT cur{};
         GetCursorPos(&cur);
         ScreenToClient(g_ov->hwnd, &cur);
         g_ov->mousePt = cur;
         g_ov->hasMousePt = true;
-        g_ov->loupeRect = ComputeLoupeRect(cur);
+        g_ov->loupeRect = (g_ov->tool == TOOL_PICKER) ? ComputeLoupeRect(cur) : RECT{};
+        g_ov->mosaicCursorRect =
+            (g_ov->tool == TOOL_MOSAIC) ? ComputeMosaicCursorRect(g_ov, cur) : RECT{};
     } else {
         g_ov->loupeRect = RECT{};
+        g_ov->mosaicCursorRect = RECT{};
     }
 
-    // 局部刷新：只刷新主工具栏、旧/新二级条、旧/新放大镜以及选区边框手柄，绝不整屏闪烁
+    // 局部刷新：只刷新主工具栏、旧/新二级条、旧/新放大镜、画笔光标以及选区边框手柄，绝不整屏闪烁
     InvalidateToolbarArea(g_ov->hwnd);
     if (oldSub.right > oldSub.left) {
         InflateRect(&oldSub, 4, 4);
@@ -2478,6 +2488,15 @@ void SetActiveTool(int newTool) {
         RECT nl = g_ov->loupeRect;
         InflateRect(&nl, 4, 4);
         InvalidateClientRect(g_ov->hwnd, nl);
+    }
+    if (oldMosaicCur.right > oldMosaicCur.left) {
+        InflateRect(&oldMosaicCur, 4, 4);
+        InvalidateClientRect(g_ov->hwnd, oldMosaicCur);
+    }
+    if (g_ov->mosaicCursorRect.right > g_ov->mosaicCursorRect.left) {
+        RECT nm = g_ov->mosaicCursorRect;
+        InflateRect(&nm, 4, 4);
+        InvalidateClientRect(g_ov->hwnd, nm);
     }
     if (hadSelArrow) {
         RECT ar = ArrowDirtyRect(prevSelArrow, POINT{-g_ov->vs.left, -g_ov->vs.top}, 30);
@@ -2523,7 +2542,20 @@ void ExecuteSubButton(int id) {
                     InvalidateClientRect(g_ov->hwnd, u);
                 }
             } else if (g_ov->tool == TOOL_MOSAIC) {
+                RECT oldMc = g_ov->mosaicCursorRect;
                 g_ov->mosaicIdx = sb.value;
+                if (g_ov->hasMousePt) {
+                    g_ov->mosaicCursorRect = ComputeMosaicCursorRect(g_ov, g_ov->mousePt);
+                }
+                if (oldMc.right > oldMc.left) {
+                    InflateRect(&oldMc, 4, 4);
+                    InvalidateClientRect(g_ov->hwnd, oldMc);
+                }
+                if (g_ov->mosaicCursorRect.right > g_ov->mosaicCursorRect.left) {
+                    RECT nm = g_ov->mosaicCursorRect;
+                    InflateRect(&nm, 4, 4);
+                    InvalidateClientRect(g_ov->hwnd, nm);
+                }
             } else {
                 g_ov->strokeIdx = sb.value;
                 if (g_ov->tool == TOOL_ARROW && IsValidArrowIndex(g_ov, g_ov->selectedAnn) &&
@@ -2834,6 +2866,40 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // 5) 标注绘制中
         if (st->drawing) {
             POINT sp{pt.x + st->vs.left, pt.y + st->vs.top};
+            if (st->draft.type == AnnType::Mosaic) {
+                POINT prev = st->draft.strokePts.empty() ? sp : st->draft.strokePts.back();
+                RECT stampedScreen = StampMosaicSegment(st->draft, prev, sp, st->draftMosaicKeys,
+                                                        OverlayBasePixelSampler, st);
+                if (st->draft.strokePts.empty() || std::abs(sp.x - prev.x) >= 2 ||
+                    std::abs(sp.y - prev.y) >= 2) {
+                    st->draft.strokePts.push_back(sp);
+                }
+                RECT oldMc = st->mosaicCursorRect;
+                st->mosaicCursorRect = ComputeMosaicCursorRect(st, pt);
+                RECT dirty{};
+                bool hasDirty = false;
+                auto addDirty = [&](RECT r) {
+                    if (r.right <= r.left || r.bottom <= r.top) return;
+                    if (!hasDirty) {
+                        dirty = r;
+                        hasDirty = true;
+                    } else {
+                        UnionRect(&dirty, &dirty, &r);
+                    }
+                };
+                addDirty(oldMc);
+                addDirty(st->mosaicCursorRect);
+                if (stampedScreen.right > stampedScreen.left &&
+                    stampedScreen.bottom > stampedScreen.top) {
+                    OffsetRect(&stampedScreen, -st->vs.left, -st->vs.top);
+                    addDirty(stampedScreen);
+                }
+                if (hasDirty) {
+                    InflateRect(&dirty, 4, 4);
+                    InvalidateClientRect(hwnd, dirty);
+                }
+                return 0;
+            }
             if (st->draft.type == AnnType::Arrow && (GetKeyState(VK_SHIFT) & 0x8000) != 0) {
                 sp = ComputeAdjustedArrowEndpoint(st->draft.a, sp, st->vs, true, st->draft.b);
             }
@@ -2922,6 +2988,21 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (hasOld && hasNew) UnionRect(&dirty, &oldL, &st->loupeRect);
                 else if (hasOld) dirty = oldL;
                 else if (hasNew) dirty = st->loupeRect;
+                if (hasOld || hasNew) {
+                    InflateRect(&dirty, 4, 4);
+                    InvalidateClientRect(hwnd, dirty);
+                }
+            }
+
+            if (st->tool == TOOL_MOSAIC) {
+                RECT oldM = st->mosaicCursorRect;
+                st->mosaicCursorRect = ComputeMosaicCursorRect(st, pt);
+                RECT dirty{};
+                bool hasOld = oldM.right > oldM.left;
+                bool hasNew = st->mosaicCursorRect.right > st->mosaicCursorRect.left;
+                if (hasOld && hasNew) UnionRect(&dirty, &oldM, &st->mosaicCursorRect);
+                else if (hasOld) dirty = oldM;
+                else if (hasNew) dirty = st->mosaicCursorRect;
                 if (hasOld || hasNew) {
                     InflateRect(&dirty, 4, 4);
                     InvalidateClientRect(hwnd, dirty);
@@ -3091,9 +3172,29 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 st->draft.color = kPalette[st->colorIdx];
                 st->draft.width = kStrokeWidths[st->strokeIdx];
                 st->draft.block = kMosaicBlocks[st->mosaicIdx];
-                RECT selDirty = st->sel;
-                InflateRect(&selDirty, 24, 24);
-                InvalidateClientRect(hwnd, selDirty);
+                st->draft.brushRadius = kMosaicBrushRadii[st->mosaicIdx];
+                if (st->draft.type == AnnType::Mosaic) {
+                    st->draft.mosaicClip = SelScreenRect();
+                    st->draft.strokePts.push_back(sp);
+                    st->draftMosaicKeys.clear();
+                    RECT stampedScreen = StampMosaicSegment(
+                        st->draft, sp, sp, st->draftMosaicKeys, OverlayBasePixelSampler, st);
+                    RECT oldMc = st->mosaicCursorRect;
+                    st->mosaicCursorRect = ComputeMosaicCursorRect(st, pt);
+                    RECT dirty = st->mosaicCursorRect;
+                    if (oldMc.right > oldMc.left) UnionRect(&dirty, &dirty, &oldMc);
+                    if (stampedScreen.right > stampedScreen.left &&
+                        stampedScreen.bottom > stampedScreen.top) {
+                        OffsetRect(&stampedScreen, -st->vs.left, -st->vs.top);
+                        UnionRect(&dirty, &dirty, &stampedScreen);
+                    }
+                    InflateRect(&dirty, 4, 4);
+                    InvalidateClientRect(hwnd, dirty);
+                } else {
+                    RECT selDirty = st->sel;
+                    InflateRect(&selDirty, 24, 24);
+                    InvalidateClientRect(hwnd, selDirty);
+                }
                 return 0;
             }
 
@@ -3174,21 +3275,36 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (st->drawing) {
             st->drawing = false;
-            RECT r = NormalizePointRect(st->draft.a, st->draft.b);
             bool added = false;
-            if (r.right - r.left > 3 || r.bottom - r.top > 3) {
-                if (st->draft.type == AnnType::Mosaic) {
-                    if (r.right - r.left > 3 && r.bottom - r.top > 3) {
-                        st->draft.patch = MakeOverlayMosaicPatch(st, st->draft.a, st->draft.b,
-                                                                 st->draft.block);
-                        st->draft.cached = !st->draft.patch.empty();
-                        st->items.push_back(st->draft);
-                        added = true;
-                    }
-                } else {
-                    st->items.push_back(st->draft);
+            if (st->draft.type == AnnType::Mosaic) {
+                st->draftMosaicKeys.clear();
+                if (!st->draft.mosaicTiles.empty()) {
+                    st->items.push_back(std::move(st->draft));
                     added = true;
                 }
+                st->draft = Ann{};
+                if (added) {
+                    OverlayState::AnnUndoEntry ue;
+                    ue.kind = OverlayState::AnnUndoEntry::ADD;
+                    ue.index = (int)st->items.size() - 1;
+                    st->undoStack.push_back(ue);
+                    ZLog(L"[ov] mosaic stroke tiles=%d items=%d",
+                         (int)st->items.back().mosaicTiles.size(), (int)st->items.size());
+                }
+                RECT oldMc = st->mosaicCursorRect;
+                st->mosaicCursorRect = ComputeMosaicCursorRect(st, pt);
+                RECT dirty = DecorExpandedRect(st->sel);
+                if (oldMc.right > oldMc.left) UnionRect(&dirty, &dirty, &oldMc);
+                if (st->mosaicCursorRect.right > st->mosaicCursorRect.left)
+                    UnionRect(&dirty, &dirty, &st->mosaicCursorRect);
+                InflateRect(&dirty, 4, 4);
+                InvalidateClientRect(hwnd, dirty);
+                return 0;
+            }
+            RECT r = NormalizePointRect(st->draft.a, st->draft.b);
+            if (r.right - r.left > 3 || r.bottom - r.top > 3) {
+                st->items.push_back(st->draft);
+                added = true;
                 if (added) {
                     OverlayState::AnnUndoEntry ue;
                     ue.kind = OverlayState::AnnUndoEntry::ADD;
@@ -3305,11 +3421,46 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        if (st && st->phase == 2 && st->tool == TOOL_MOSAIC && !st->drawing) {
+            int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            int nextIdx = st->mosaicIdx + (delta > 0 ? 1 : -1);
+            if (nextIdx < 0) nextIdx = 0;
+            if (nextIdx > 2) nextIdx = 2;
+            if (nextIdx != st->mosaicIdx) {
+                RECT oldMc = st->mosaicCursorRect;
+                st->mosaicIdx = nextIdx;
+                if (st->hasMousePt) {
+                    st->mosaicCursorRect = ComputeMosaicCursorRect(st, st->mousePt);
+                }
+                InvalidateToolbarArea(hwnd);
+                if (oldMc.right > oldMc.left) {
+                    InflateRect(&oldMc, 4, 4);
+                    InvalidateClientRect(hwnd, oldMc);
+                }
+                if (st->mosaicCursorRect.right > st->mosaicCursorRect.left) {
+                    RECT nm = st->mosaicCursorRect;
+                    InflateRect(&nm, 4, 4);
+                    InvalidateClientRect(hwnd, nm);
+                }
+            }
+            return 0;
+        }
         break;
     }
 
     case WM_RBUTTONDOWN: {
         if (!st) break;
+        if (st->drawing) {
+            st->drawing = false;
+            st->draft = Ann{};
+            st->draftMosaicKeys.clear();
+            ReleaseCapture();
+            RECT dirty = DecorExpandedRect(st->sel);
+            if (st->mosaicCursorRect.right > st->mosaicCursorRect.left)
+                UnionRect(&dirty, &dirty, &st->mosaicCursorRect);
+            InvalidateClientRect(hwnd, dirty);
+            return 0;
+        }
         if (st->annDragMode != ArrowHit::None) {
             int idx = st->annDragIdx;
             ArrowHit oldMode = st->annDragMode;
@@ -3348,6 +3499,8 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             st->subBtns.clear();
             st->subBarRect = RECT{};
             st->loupeRect = RECT{};
+            st->mosaicCursorRect = RECT{};
+            st->draftMosaicKeys.clear();
             POINT cur{};
             GetCursorPos(&cur);
             ScreenToClient(hwnd, &cur);
@@ -3373,6 +3526,17 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         };
 
         if (wp == VK_ESCAPE) {
+            if (st->drawing) {
+                st->drawing = false;
+                st->draft = Ann{};
+                st->draftMosaicKeys.clear();
+                ReleaseCapture();
+                RECT dirty = DecorExpandedRect(st->sel);
+                if (st->mosaicCursorRect.right > st->mosaicCursorRect.left)
+                    UnionRect(&dirty, &dirty, &st->mosaicCursorRect);
+                InvalidateClientRect(hwnd, dirty);
+                return 0;
+            }
             if (st->annDragMode != ArrowHit::None) {
                 int idx = st->annDragIdx;
                 ArrowHit oldMode = st->annDragMode;

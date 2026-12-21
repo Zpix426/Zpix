@@ -1,19 +1,31 @@
 #pragma once
 #include "util.h"
+#include <cstdint>
+#include <unordered_set>
 #include <vector>
 
 enum class AnnType { Rect, Arrow, Text, Mosaic };
 
+struct MosaicTile {
+    int gx = 0;                 // 网格 X 坐标（屏幕 X = gx * block）
+    int gy = 0;                 // 网格 Y 坐标（屏幕 Y = gy * block）
+    COLORREF color = 0;         // 该马赛克块采样后的平均颜色
+};
+
 struct Ann {
     AnnType type = AnnType::Rect;
-    POINT a{};              // 起点（屏幕坐标）
-    POINT b{};              // 终点（屏幕坐标）
-    std::wstring text;      // 文本工具
+    POINT a{};                  // 起点（屏幕坐标）
+    POINT b{};                  // 终点（屏幕坐标）
+    std::wstring text;          // 文本工具
     COLORREF color = RGB(239, 68, 68);
-    int width = 4;          // 线宽（2 / 4 / 6）
-    int fontSize = 22;      // 文本字号（16 / 22 / 32）
-    int block = 10;         // 马赛克块大小
-    Bitmap32 patch;         // 马赛克预览缓存（屏幕坐标区域，左上角 = a）
+    int width = 4;              // 线宽（2 / 4 / 6）
+    int fontSize = 22;          // 文本字号（16 / 22 / 32）
+    int block = 10;             // 马赛克像素块大小
+    int brushRadius = 18;       // 马赛克涂抹画笔半径（像素）
+    RECT mosaicClip{};          // 马赛克所属选区裁剪范围（屏幕坐标）
+    std::vector<POINT> strokePts;       // 马赛克涂抹路径点（屏幕坐标）
+    std::vector<MosaicTile> mosaicTiles; // 网格对齐的马赛克块缓存
+    Bitmap32 patch;             // 兼容旧矩形马赛克缓存
     bool cached = false;
 };
 
@@ -45,5 +57,17 @@ Bitmap32 MakeMosaicPatch(const Bitmap32& shot, POINT a, POINT b, int block);
 
 // 在 Bitmap32 内部对局部矩形做马赛克（坐标为图片坐标）
 void ApplyMosaic(Bitmap32& bm, RECT local, int block);
+
+// 自由涂抹马赛克：沿屏幕坐标线段 p0->p1 以 brushRadius 半径增量盖章网格对齐马赛克块
+// sampler(screenX, screenY) 返回该屏幕像素的 ARGB（0xAARRGGBB）
+using PixelSampler = uint32_t (*)(void* ctx, int screenX, int screenY);
+RECT StampMosaicSegment(Ann& ann, POINT p0, POINT p1, std::unordered_set<uint64_t>& seenKeys,
+                        PixelSampler sampler, void* samplerCtx);
+
+// 当底层底图发生变化（如切换图内翻译原图/译文）时，按当前底图重新采样已有涂抹块颜色
+void ResampleMosaicTiles(Ann& ann, PixelSampler sampler, void* samplerCtx);
+
+// 仅在覆盖层预览时绘制马赛克圆形画笔光标（不参与导出）
+void DrawMosaicBrushRing(HDC dc, POINT centerClient, int radius, bool active);
 
 RECT NormalizePointRect(POINT a, POINT b);

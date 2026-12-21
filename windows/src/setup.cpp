@@ -27,7 +27,7 @@
 #define RES_KEYS_TXT 204
 
 static const wchar_t* kAppName = L"Zpix 截图";
-static const wchar_t* kAppVersion = L"0.4.1";
+static const wchar_t* kAppVersion = L"0.4.2";
 static const wchar_t* kAppTagline = L"截图贴图 · 本地 OCR · 多引擎翻译 · 全局划词";
 static const wchar_t* kRegUninstall =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Zpix";

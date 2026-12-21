@@ -74,6 +74,139 @@ Bitmap32 MakeMosaicPatch(const Bitmap32& shot, POINT a, POINT b, int block) {
     return out;
 }
 
+static inline int FloorDiv(int a, int b) {
+    int q = a / b;
+    int r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) --q;
+    return q;
+}
+
+static inline uint64_t PackTileKey(int gx, int gy) {
+    return ((uint64_t)(uint32_t)gx << 32) | (uint32_t)gy;
+}
+
+static COLORREF SampleTileAverage(RECT tileScreen, PixelSampler sampler, void* ctx) {
+    if (!sampler || tileScreen.right <= tileScreen.left || tileScreen.bottom <= tileScreen.top) {
+        return RGB(120, 120, 120);
+    }
+    uint64_t r = 0, g = 0, b = 0;
+    int n = 0;
+    for (int y = tileScreen.top; y < tileScreen.bottom; ++y) {
+        for (int x = tileScreen.left; x < tileScreen.right; ++x) {
+            uint32_t px = sampler(ctx, x, y);
+            r += (px >> 16) & 0xFF;
+            g += (px >> 8) & 0xFF;
+            b += px & 0xFF;
+            ++n;
+        }
+    }
+    if (!n) return RGB(120, 120, 120);
+    return RGB((BYTE)(r / n), (BYTE)(g / n), (BYTE)(b / n));
+}
+
+static float PointToSegmentDistSq(float px, float py, float ax, float ay, float bx, float by) {
+    float dx = bx - ax;
+    float dy = by - ay;
+    float lenSq = dx * dx + dy * dy;
+    if (lenSq < 1e-4f) {
+        float ex = px - ax, ey = py - ay;
+        return ex * ex + ey * ey;
+    }
+    float t = ((px - ax) * dx + (py - ay) * dy) / lenSq;
+    if (t < 0.0f) t = 0.0f;
+    else if (t > 1.0f) t = 1.0f;
+    float cx = ax + dx * t;
+    float cy = ay + dy * t;
+    float ex = px - cx, ey = py - cy;
+    return ex * ex + ey * ey;
+}
+
+RECT StampMosaicSegment(Ann& ann, POINT p0, POINT p1, std::unordered_set<uint64_t>& seenKeys,
+                        PixelSampler sampler, void* samplerCtx) {
+    RECT dirty{};
+    int block = ann.block < 2 ? 2 : ann.block;
+    int radius = ann.brushRadius < 2 ? 2 : ann.brushRadius;
+    RECT clip = ann.mosaicClip;
+    if (clip.right <= clip.left || clip.bottom <= clip.top) return dirty;
+
+    int minX = std::max<int>(clip.left, std::min(p0.x, p1.x) - radius - block);
+    int maxX = std::min<int>(clip.right - 1, std::max(p0.x, p1.x) + radius + block);
+    int minY = std::max<int>(clip.top, std::min(p0.y, p1.y) - radius - block);
+    int maxY = std::min<int>(clip.bottom - 1, std::max(p0.y, p1.y) + radius + block);
+    if (minX > maxX || minY > maxY) return dirty;
+
+    int gx0 = FloorDiv(minX, block);
+    int gx1 = FloorDiv(maxX, block);
+    int gy0 = FloorDiv(minY, block);
+    int gy1 = FloorDiv(maxY, block);
+
+    float hitR = (float)radius + (float)block * 0.25f;
+    float hitRSq = hitR * hitR;
+    bool hasDirty = false;
+
+    for (int gy = gy0; gy <= gy1; ++gy) {
+        float cy = (float)(gy * block) + (float)block * 0.5f;
+        for (int gx = gx0; gx <= gx1; ++gx) {
+            float cx = (float)(gx * block) + (float)block * 0.5f;
+            if (PointToSegmentDistSq(cx, cy, (float)p0.x, (float)p0.y, (float)p1.x, (float)p1.y) >
+                hitRSq) {
+                continue;
+            }
+            RECT raw{gx * block, gy * block, (gx + 1) * block, (gy + 1) * block};
+            RECT tr{};
+            if (!IntersectRect(&tr, &raw, &clip)) continue;
+
+            uint64_t key = PackTileKey(gx, gy);
+            if (!seenKeys.insert(key).second) continue;
+
+            MosaicTile tile;
+            tile.gx = gx;
+            tile.gy = gy;
+            tile.color = SampleTileAverage(tr, sampler, samplerCtx);
+            ann.mosaicTiles.push_back(tile);
+
+            if (!hasDirty) {
+                dirty = tr;
+                hasDirty = true;
+            } else {
+                UnionRect(&dirty, &dirty, &tr);
+            }
+        }
+    }
+    return dirty;
+}
+
+void ResampleMosaicTiles(Ann& ann, PixelSampler sampler, void* samplerCtx) {
+    if (ann.type != AnnType::Mosaic || ann.mosaicTiles.empty() || !sampler) return;
+    int block = ann.block < 2 ? 2 : ann.block;
+    RECT clip = ann.mosaicClip;
+    bool hasClip = (clip.right > clip.left && clip.bottom > clip.top);
+    for (auto& t : ann.mosaicTiles) {
+        RECT raw{t.gx * block, t.gy * block, (t.gx + 1) * block, (t.gy + 1) * block};
+        RECT tr = raw;
+        if (hasClip && !IntersectRect(&tr, &raw, &clip)) continue;
+        t.color = SampleTileAverage(tr, sampler, samplerCtx);
+    }
+}
+
+void DrawMosaicBrushRing(HDC dc, POINT centerClient, int radius, bool active) {
+    if (radius < 2) return;
+    Gdiplus::Graphics g(dc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+    float cx = (float)centerClient.x;
+    float cy = (float)centerClient.y;
+    float r = (float)radius;
+
+    Gdiplus::Pen outer(Gdiplus::Color(175, 20, 22, 26), 2.4f);
+    g.DrawEllipse(&outer, cx - r, cy - r, r * 2.0f, r * 2.0f);
+
+    Gdiplus::Color innerCol =
+        active ? Gdiplus::Color(245, 240, 144, 21) : Gdiplus::Color(245, 255, 255, 255);
+    Gdiplus::Pen inner(innerCol, 1.35f);
+    g.DrawEllipse(&inner, cx - r, cy - r, r * 2.0f, r * 2.0f);
+}
+
 static Gdiplus::Color ToGdipColor(COLORREF c, BYTE a = 255) {
     return Gdiplus::Color(a, GetRValue(c), GetGValue(c), GetBValue(c));
 }
@@ -346,21 +479,39 @@ void DrawAnnotations(HDC dc, const std::vector<Ann>& items, POINT offset) {
             break;
         }
         case AnnType::Mosaic: {
-            RECT r = NormalizePointRect(it.a, it.b);
-            if (it.cached && !it.patch.empty()) {
-                HBITMAP bmp = nullptr;
-                HGDIOBJ old = nullptr;
-                HDC src = CreateBitmapDC(it.patch, bmp, old);
-                BitBlt(dc, r.left + offset.x, r.top + offset.y, it.patch.w, it.patch.h, src, 0,
-                       0, SRCCOPY);
-                SelectObject(src, old);
-                DeleteDC(src);
-                DeleteObject(bmp);
+            if (!it.mosaicTiles.empty()) {
+                int block = it.block < 2 ? 2 : it.block;
+                bool hasClip =
+                    (it.mosaicClip.right > it.mosaicClip.left &&
+                     it.mosaicClip.bottom > it.mosaicClip.top);
+                HBRUSH dcBrush = (HBRUSH)GetStockObject(DC_BRUSH);
+                COLORREF oldBrushCol = GetDCBrushColor(dc);
+                for (const auto& t : it.mosaicTiles) {
+                    RECT raw{t.gx * block, t.gy * block, (t.gx + 1) * block, (t.gy + 1) * block};
+                    RECT tr = raw;
+                    if (hasClip && !IntersectRect(&tr, &raw, &it.mosaicClip)) continue;
+                    OffsetRect(&tr, offset.x, offset.y);
+                    SetDCBrushColor(dc, t.color);
+                    FillRect(dc, &tr, dcBrush);
+                }
+                SetDCBrushColor(dc, oldBrushCol);
             } else {
-                OffsetRect(&r, offset.x, offset.y);
-                HBRUSH br = CreateSolidBrush(RGB(120, 120, 120));
-                FillRect(dc, &r, br);
-                DeleteObject(br);
+                RECT r = NormalizePointRect(it.a, it.b);
+                if (it.cached && !it.patch.empty()) {
+                    HBITMAP bmp = nullptr;
+                    HGDIOBJ old = nullptr;
+                    HDC src = CreateBitmapDC(it.patch, bmp, old);
+                    BitBlt(dc, r.left + offset.x, r.top + offset.y, it.patch.w, it.patch.h, src, 0,
+                           0, SRCCOPY);
+                    SelectObject(src, old);
+                    DeleteDC(src);
+                    DeleteObject(bmp);
+                } else {
+                    OffsetRect(&r, offset.x, offset.y);
+                    HBRUSH br = CreateSolidBrush(RGB(120, 120, 120));
+                    FillRect(dc, &r, br);
+                    DeleteObject(br);
+                }
             }
             break;
         }
@@ -372,9 +523,10 @@ Bitmap32 RenderSelectionFromCrop(const Bitmap32& baseCrop, RECT sel, const std::
     Bitmap32 out = baseCrop;
     if (out.empty()) return out;
 
-    // 马赛克先做（作用在底图上），其它标注后画
+    // 兼容旧矩形马赛克（若马赛克条目尚未预采样网格块，则直接作用在底图上）；
+    // 新涂抹式马赛克自带 mosaicTiles，随 DrawAnnotations 按真实绘制层级一并合成
     for (const auto& it : items) {
-        if (it.type != AnnType::Mosaic) continue;
+        if (it.type != AnnType::Mosaic || !it.mosaicTiles.empty()) continue;
         RECT r = NormalizePointRect(it.a, it.b);
         RECT local{r.left - sel.left, r.top - sel.top, r.right - sel.left, r.bottom - sel.top};
         ApplyMosaic(out, local, it.block);
