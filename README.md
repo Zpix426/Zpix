@@ -20,6 +20,10 @@
 
 <br />
 
+**简体中文** · [English](README.en.md)
+
+<br />
+
 **[项目官网 (zpix.426tao.com)](https://zpix.426tao.com)** ·
 **[下载安装包 (Releases)](https://github.com/Zpix426/Zpix/releases)** ·
 [功能亮点](#功能亮点) ·
@@ -140,7 +144,8 @@ Zpix/
 ├── docs/images/             # 产品文档与界面预览资源
 ├── .github/workflows/       # GitHub Actions 自动构建与 Release 发布工作流
 ├── LICENSE                  # MIT 开源许可证
-└── README.md
+├── README.md                # 中文说明文档
+└── README.en.md             # English Documentation
 ```
 
 ---
